@@ -146,81 +146,80 @@ def main():
         # Crea un hilo para la sesión de chat
         conversation = openai_client.conversations.create()
 
+        functions = {
+            "next_visible_event": next_visible_event,
+            "calculate_observation_cost": calculate_observation_cost,
+            "generate_observation_report": generate_observation_report,
+        }
+        agent_ref = {
+            "agent_reference": {"name": agent.name, "type": "agent_reference"}
+        }
+
         while True:
             user_input = input(
                 "Enter a prompt for the astronomy agent. Use 'quit' to exit.\nUSER: "
             ).strip()
             if user_input.lower() == "quit":
-                print("Exiting chat.")
                 break
+            if not user_input:
+                continue
 
-            # Create a list to hold function call outputs that will be sent back as input to the agent
-            # Crea una lista para devolver al agente los resultados de las llamadas a funciones
-            input_list: ResponseInputParam = []
+            # Envía el mensaje una sola vez en la conversación actual.
+            input_list: ResponseInputParam = [
+                {"role": "user", "content": user_input}
+            ]
 
-            # Send a prompt to the agent
-            # Envía una instrucción al agente
-            openai_client.conversations.items.create(
-                conversation_id=conversation.id,
-                items=[{"type": "message", "role": "user", "content": user_input}],
-            )
-
-            # Retrieve the agent's response, which may include function calls
-            # Recupera la respuesta del agente, que puede incluir llamadas a funciones
-            response = openai_client.responses.create(
-                conversation=conversation.id,
-                extra_body={
-                    "agent_reference": {"name": agent.name, "type": "agent_reference"}
-                },
-                input=input_list,
-            )
-
-
-    # Comprueba si la ejecución falló
-    if response.status == "failed":
-        print(f"Response failed: {response.error}")
-
-        # Process function calls
-        # Procesa las llamadas a funciones
-    for item in response.output:
-        if item.type == "function_call":
-            # Identifica la herramienta correspondiente
-            function_name = item.name
-            result = None
-            if item.name == "next_visible_event":
-                result = next_visible_event(**json.loads(item.arguments))
-            elif item.name == "calculate_observation_cost":
-                result = calculate_observation_cost(**json.loads(item.arguments))
-            elif item.name == "generate_observation_report":
-                result = generate_observation_report(**json.loads(item.arguments))
-
-            # Agrega el texto de salida
-            input_list.append(
-                FunctionCallOutput(
-                    type="function_call_output",
-                    call_id=item.call_id,
-                    output=result,
+            # Completa todas las rondas de herramientas antes de pedir otro mensaje.
+            while True:
+                response = openai_client.responses.create(
+                    conversation=conversation.id,
+                    extra_body=agent_ref,
+                    input=input_list,
                 )
-            )
+                if response.status in ("failed", "cancelled", "incomplete"):
+                    print(f"Response {response.status}: {response.error or response.incomplete_details}")
+                    # Evita reutilizar una conversación con llamadas sin resolver.
+                    conversation = openai_client.conversations.create()
+                    print("Started a new conversation.")
+                    break
 
-            # Send function call outputs back to the model and retrieve a response
-            # Devuelve al modelo los resultados de las funciones y recupera una respuesta
-    if input_list:
-        response = openai_client.responses.create(
-            conversation=conversation.id,
-            input=input_list,
-            extra_body={"agent_reference": {"name": agent.name, "type": "agent_reference"}},
+                input_list = []
+                for item in response.output:
+                    if item.type != "function_call":
+                        continue
+
+                    print(f"FUNCTION: {item.name}")
+                    try:
+                        if item.name not in functions:
+                            raise ValueError(f"Unknown function: {item.name}")
+                        arguments = json.loads(item.arguments)
+                        result = functions[item.name](**arguments)
+                        if not isinstance(result, str):
+                            result = json.dumps(result, ensure_ascii=False, default=str)
+                    except Exception as error:
+                        print(f"Function error: {error}")
+                        result = json.dumps({"error": f"{item.name} failed"})
+
+                    # Cada llamada debe recibir su propio resultado con el mismo ID.
+                    input_list.append(
+                        FunctionCallOutput(
+                            type="function_call_output",
+                            call_id=item.call_id,
+                            output=result,
+                        )
+                    )
+
+                if not input_list:
+                    print(f"AGENT: {response.output_text or '[No text returned]'}")
+                    break
+
+        # Elimina la versión al salir del chat, con el cliente todavía abierto.
+        project_client.agents.delete_version(
+            agent_name=agent.name, agent_version=agent.version
         )
-
-    # Muestra la respuesta del agente
-    print(f"AGENT: {response.output_text}")
-
-
-    # Delete the agent when done
-    # Elimina el agente al terminar
-    project_client.agents.delete_version(agent_name=agent.name, agent_version=agent.version)
-    print("Deleted agent.")
+        print("Deleted agent.")
 
 
 if __name__ == "__main__":
     main()
+
